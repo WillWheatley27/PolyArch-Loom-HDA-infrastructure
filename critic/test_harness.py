@@ -11,6 +11,10 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+VENV_PY = REPO / ".venv" / "bin" / "python"
+sys.path.insert(0, str(REPO))
+from agent.test_agent import FakeAPI, reply  # noqa: E402
 BAD = "module dut (input logic a, output logic y); assign y = ; endmodule\n"
 
 
@@ -27,14 +31,16 @@ class Harness(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_agent(self, script: str, evaluator="E2", time_limit_s=60) -> Path:
-        """Run a fake agent (a Python script) under the harness; return the run folder."""
-        agent = self.tmp / "agent" / "agent.py"
-        agent.write_text(script)
+    def run_agent(self, script: str, evaluator="E2", time_limit_s=60, agent=None, env=None) -> Path:
+        """Run a fake agent (a Python script), or the given agent config, under the harness."""
+        if agent is None:
+            fake = self.tmp / "agent" / "agent.py"
+            fake.write_text(script)
+            agent = {"cmd": ["python3", str(fake)], "binds": [str(fake.parent)]}
         cfg = self.tmp / "config.json"
         cfg.write_text(json.dumps({"block": "mult", "evaluator": evaluator, "time_limit_s": time_limit_s,
-                                   "agent": {"cmd": ["python3", str(agent)], "binds": [str(agent.parent)]}}))
-        env = dict(os.environ, CRITIC_SECRETS=str(self.secrets), CRITIC_WORK=str(self.tmp / "work"))
+                                   "agent": agent}))
+        env = dict(os.environ, **(env or {}), CRITIC_SECRETS=str(self.secrets), CRITIC_WORK=str(self.tmp / "work"))
         out = subprocess.run([sys.executable, str(HERE / "harness.py"), str(cfg), str(self.runs)], env=env,
                              capture_output=True, text=True, check=True).stdout
         return Path(out.strip())
@@ -95,6 +101,38 @@ pathlib.Path('seen.json').write_text(json.dumps(seen))
         run = self.run_agent("pass", "E1")
         self.assertTrue(json.loads((run / "critic" / "run.json").read_text())["one_shot"])
         self.assertIn("once", (run / "workspace" / "TASK.md").read_text())
+
+    def test_a_passed_key_is_never_on_the_sandbox_command_line(self):
+        probe = ("import harness, json, pathlib; print(json.dumps(harness.sandbox(pathlib.Path('/x'), "
+                 "pathlib.Path('/s'), {'cmd': ['a'], 'pass_env': ['HDA_TEST_KEY']})))")
+        out = subprocess.run([sys.executable, "-c", probe], cwd=HERE, capture_output=True, text=True, check=True,
+                             env=dict(os.environ, HDA_TEST_KEY="sk-on-the-command-line?")).stdout
+        cmd, env = json.loads(out)
+        self.assertNotIn("sk-on-the-command-line?", " ".join(cmd))   # `ps` shows every user the command line
+        self.assertEqual(env["HDA_TEST_KEY"], "sk-on-the-command-line?")
+
+    @unittest.skipUnless(VENV_PY.exists(), "needs the .venv with the anthropic SDK")
+    def test_the_model_agent_runs_in_the_sandbox_with_its_key_passed_not_saved(self):
+        submit = "python3 submit.py mult dut dut.sv"
+        api = FakeAPI([
+            reply([{"type": "tool_use", "id": "w", "name": "write_file", "input": {"path": "dut.sv", "content": BAD}},
+                   {"type": "tool_use", "id": "s", "name": "bash", "input": {"command": submit}}], "tool_use"),
+            reply([{"type": "text", "text": "done"}], "end_turn")])
+        self.addCleanup(api.close)
+        agent = {"cmd": [str(VENV_PY), str(REPO / "agent" / "agent.py"), "--model", "claude-opus-5-5",
+                         "--effort", "high"],
+                 "binds": [str(REPO / ".venv"), str(REPO / "agent")],
+                 "env": {"ANTHROPIC_BASE_URL": api.url}, "pass_env": ["ANTHROPIC_API_KEY"]}
+        run = self.run_agent("", agent=agent, env={"ANTHROPIC_API_KEY": "sk-fake-key"})
+        self.assertEqual(json.loads((run / "outcome.json").read_text())["exit_code"], 0,
+                         (run / "agent.log").read_text())
+        self.assertEqual(api.requests[0]["messages"][0]["content"].count("Submitting"), 1)   # TASK.md sent
+        result = api.requests[1]["messages"][2]["content"][1]["content"]
+        self.assertIn("fail_lint", result)                        # the Critic's grade reached the model
+        sample = json.loads((run / "critic" / "samples.jsonl").read_text())
+        self.assertEqual(sample["result"]["verdict"], "fail_lint")
+        self.assertEqual(json.loads((run / "agent.log").read_text().splitlines()[-1])["event"], "end")
+        self.assertNotIn("sk-fake-key", (run / "config.json").read_text())
 
 
 if __name__ == "__main__":

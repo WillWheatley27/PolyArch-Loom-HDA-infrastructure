@@ -10,6 +10,8 @@ config.json:
   agent.cmd      the agent's command, run inside the sandbox with the workspace as its folder
   agent.env      extra environment for the agent (optional)
   agent.binds    host paths the agent's program needs, mounted read-only at the same path (optional)
+  agent.pass_env names of variables copied from the harness's environment, e.g. an API key, so that
+                 the secret is never written into config.json (optional)
 
 The harness's own environment must hold CRITIC_SECRETS; the agent's never does.
 
@@ -74,21 +76,21 @@ def workspace(ws: Path, block: str, evaluator: str) -> None:
             dst.chmod(0o444)
 
 
-def sandbox(ws: Path, sock: Path, agent: dict) -> list[str]:
+def sandbox(ws: Path, sock: Path, agent: dict) -> tuple[list[str], dict[str, str]]:
+    """The bwrap command and the agent's whole environment. The environment is handed to bwrap, which
+    passes it on, rather than put on bwrap's command line, where `ps` would show a passed API key."""
     cmd = ["bwrap", "--die-with-parent", "--unshare-all", "--share-net", "--new-session",
            "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc",
            "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin",
            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
            "--bind", str(ws), "/work", "--dir", "/run", "--bind", str(sock), "/run/critic.sock",
-           "--chdir", "/work", "--clearenv",
-           "--setenv", "PATH", "/usr/local/bin:/usr/bin", "--setenv", "HOME", "/work",
-           "--setenv", "HDA_CRITIC_SOCKET", "/run/critic.sock"]
+           "--chdir", "/work"]
     for p in agent.get("binds", []):
         cmd += ["--ro-bind", p, p]
-    for k, v in agent.get("env", {}).items():
-        cmd += ["--setenv", k, v]
-    return cmd + ["--"] + agent["cmd"]
+    env = {"PATH": "/usr/local/bin:/usr/bin", "HOME": "/work", "HDA_CRITIC_SOCKET": "/run/critic.sock",
+           **agent.get("env", {}), **{k: os.environ[k] for k in agent.get("pass_env", [])}}
+    return cmd + ["--"] + agent["cmd"], env
 
 
 def run(cfg_path: Path, runs_root: Path) -> Path:
@@ -110,7 +112,8 @@ def run(cfg_path: Path, runs_root: Path) -> Path:
 
     start = time.time()
     with (run_dir / "agent.log").open("w") as log:
-        agent = subprocess.Popen(sandbox(run_dir / "workspace", sock, cfg["agent"]), stdout=log,
+        cmd, env = sandbox(run_dir / "workspace", sock, cfg["agent"])
+        agent = subprocess.Popen(cmd, env=env, stdout=log,
                                  stderr=subprocess.STDOUT, start_new_session=True)
         try:
             code, timed_out = agent.wait(timeout=cfg["time_limit_s"]), False
