@@ -18,14 +18,36 @@ def call(utc, usd, i=10, o=5, cw=0, cr=0, iterations=None):
     return {"utc": utc, "event": "call", "usage": u, "usd": usd}
 
 
+REF = {"verdict": "pass", "timing_met": True, "area_um2": 2000.0, "power_mw": {"1x64": 20.0, "2x32": 20.0, "4x16": 20.0}}
+
+
+def blocks_dir() -> Path:
+    """A blocks folder whose mult reference is REF."""
+    d = Path(tempfile.mkdtemp())
+    (d / "mult").mkdir()
+    (d / "mult" / "reference.json").write_text(json.dumps(REF))
+    return d
+
+
 class Curve(unittest.TestCase):
     def curve(self, samples, log):
         run = Path(tempfile.mkdtemp())
         (run / "critic").mkdir()
-        (run / "critic" / "samples.jsonl").write_text("".join(json.dumps(s) + "\n" for s in samples))
+        (run / "critic" / "samples.jsonl").write_text(
+            "".join(json.dumps({"block": "mult", **s}) + "\n" for s in samples))
         (run / "agent.log").write_text("".join(json.dumps(e) + "\n" for e in log) + "a stray non-JSON line\n")
-        out = subprocess.run([sys.executable, str(CURVE), str(run)], capture_output=True, text=True, check=True)
+        out = subprocess.run([sys.executable, str(CURVE), str(run), "--blocks", str(blocks_dir())],
+                             capture_output=True, text=True, check=True)
         return list(csv.DictReader(io.StringIO(out.stdout)))
+
+    def test_the_score_is_the_references_area_times_power_over_the_designs_zero_unless_it_passes_at_speed(self):
+        half = {"verdict": "pass", "timing_met": True, "area_um2": 4000.0, "power_mw": {"1x64": 20.0, "2x32": 20.0, "4x16": 20.0}}
+        better = {"verdict": "pass", "timing_met": True, "area_um2": 1000.0, "power_mw": {"1x64": 10.0, "2x32": 30.0, "4x16": 20.0}}
+        slow = dict(better, timing_met=False)
+        rows = self.curve([{"n": i + 1, "utc": f"2026-12-03T10:0{i}:00Z", "t_s": 60.0 * i, "result": r}
+                           for i, r in enumerate([half, {"verdict": "fail_sim"}, slow, better])], [])
+        self.assertEqual([float(r["score"]) for r in rows], [0.5, 0.0, 0.0, 2.0])      # mean power, here 20 mW
+        self.assertEqual([float(r["best_score"]) for r in rows], [0.5, 0.5, 0.5, 2.0])
 
     def test_each_submission_carries_the_spend_up_to_its_arrival(self):
         good = {"verdict": "pass", "timing_met": True, "area_um2": 2612.8,

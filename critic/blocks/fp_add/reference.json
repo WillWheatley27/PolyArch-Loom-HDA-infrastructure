@@ -1,0 +1,15 @@
+{
+ "verdict": "pass",
+ "checks": 302066,
+ "target_ghz": 1.0,
+ "area_um2": 2414.2,
+ "arrival_ns": 0.987645,
+ "timing_met": true,
+ "power_mw": {
+  "1xfp64": 13.9,
+  "2xfp32": 13.5,
+  "4xfp16": 13.5
+ },
+ "lint_warnings": "%Warning-UNUSEDSIGNAL: /edata1/will/PolyArch-Loom-HDA-infrastructure/critic/blocks/fp_add/ref/fp_add_ref.sv:187:30: Bits of signal are not used: 'sum'[50,33,16]",
+ "elapsed_s": 278.1
+}

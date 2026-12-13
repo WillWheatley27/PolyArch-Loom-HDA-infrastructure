@@ -1,0 +1,20 @@
+{
+ "verdict": "pass",
+ "checks": 1000652,
+ "target_ghz": 1.0,
+ "area_um2": 303.8,
+ "arrival_ns": 0.999088,
+ "timing_met": true,
+ "power_mw": {
+  "addsub_1x64": 2.16,
+  "addsub_2x32": 2.154,
+  "addsub_4x16": 2.146,
+  "addsub_8x8": 2.144,
+  "minmax_1x64": 2.481,
+  "minmax_2x32": 2.455,
+  "minmax_4x16": 2.414,
+  "minmax_8x8": 2.391
+ },
+ "lint_warnings": "",
+ "elapsed_s": 205.0
+}

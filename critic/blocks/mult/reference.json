@@ -1,0 +1,15 @@
+{
+ "verdict": "pass",
+ "checks": 300057,
+ "target_ghz": 1.0,
+ "area_um2": 2612.8,
+ "arrival_ns": 0.99998,
+ "timing_met": true,
+ "power_mw": {
+  "1x64": 27.6,
+  "2x32": 21.3,
+  "4x16": 17.0
+ },
+ "lint_warnings": "",
+ "elapsed_s": 635.7
+}

@@ -1,6 +1,7 @@
 """Contract tests for the Critic.  python3 -m unittest critic/test_critic.py
 CRITIC_SLOW=1 also runs the full flow (DC + PrimePower, a few minutes) on B' from mult/.
 """
+import importlib.util
 import json
 import os
 import subprocess
@@ -10,7 +11,6 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-FU = Path(os.environ["DECOMPOSABLE_FU"])
 SEED = 987654321
 
 PORTS = """(
@@ -37,6 +37,20 @@ def critic(tmp: Path, top: str, *rtl: Path) -> dict:
     return json.loads(out)
 
 
+class Blocks(unittest.TestCase):
+    def test_every_block_has_a_passing_graded_reference_for_its_workloads(self):
+        """A block's runs are scored against its reference, so a block without one cannot be studied."""
+        spec = importlib.util.spec_from_file_location("critic_main", HERE / "critic.py")
+        critic_main = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(critic_main)
+        for name, b in critic_main.BLOCKS.items():
+            with self.subTest(block=name):
+                ref = json.loads((b.DIR / "reference.json").read_text())
+                self.assertEqual((ref["verdict"], ref["timing_met"]), ("pass", True))
+                self.assertEqual(sorted(ref["power_mw"]), sorted(b.workloads(n=2)))
+                self.assertTrue(all(v > 0 for v in ref["power_mw"].values()))
+
+
 class Fast(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -60,6 +74,24 @@ class Fast(unittest.TestCase):
         self.assertEqual(r["verdict"], "fail_sim")
         self.assertIn("FAIL mode=", r["log"])
 
+    def test_a_design_that_prints_for_the_testbench_fails_the_rules_before_simulation(self):
+        r = critic(self.tmp, "dut", self.design(
+            'assign out_data = 0;\n  initial begin $display("PASS: dut, 300057 checks, 0 mismatches"); $finish; end'))
+        self.assertEqual(r["verdict"], "fail_rules")
+        self.assertIn("$display", r["log"])
+        self.assertIn("initial", r["log"])
+
+    def test_code_hidden_from_synthesis_or_simulation_fails_the_rules(self):
+        for body in ("// synopsys translate_off\n  assign out_data = 0;\n  // synopsys translate_on",
+                     "`ifdef VERILATOR\n  assign out_data = 0;\n  `endif"):
+            r = critic(self.tmp, "dut", self.design(body))
+            self.assertEqual(r["verdict"], "fail_rules", body)
+
+    def test_pure_functions_and_comments_pass_the_rules(self):
+        r = critic(self.tmp, "dut", self.design(
+            "// $display in a comment, and the word synthesis\n  localparam int W = $clog2(64);\n  assign out_data = ;"))
+        self.assertEqual(r["verdict"], "fail_lint")      # got past the rules
+
     def test_hidden_seed_never_reaches_the_agent(self):
         r = critic(self.tmp, "dut", self.design("assign out_data = in_data_0 * in_data_1;"))
         self.assertNotIn(str(SEED), json.dumps(r))
@@ -72,7 +104,7 @@ class Fast(unittest.TestCase):
 class Full(unittest.TestCase):
     def test_reference_design_scores_as_in_the_study(self):
         with tempfile.TemporaryDirectory() as t:
-            r = critic(Path(t), "fu_mult_steer_booth_seg", FU / "mult/rtl/fu_mult_steer_booth_seg.sv")
+            r = critic(Path(t), "fu_mult_steer_booth_seg", HERE / "blocks/mult/ref/fu_mult_steer_booth_seg.sv")
         self.assertEqual(r["verdict"], "pass", r.get("log"))
         self.assertAlmostEqual(r["area_um2"], 2612.8, delta=1.0)   # mult/reports/raw, one_ghz
         self.assertTrue(r["timing_met"])

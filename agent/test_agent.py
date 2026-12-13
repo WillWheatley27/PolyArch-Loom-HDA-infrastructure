@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,7 +61,8 @@ DONE = reply([{"type": "text", "text": "done"}], "end_turn")
 
 
 class FakeAPI:
-    """Serves the scripted replies in order, streamed when asked, and keeps every request's body and headers."""
+    """Serves the scripted replies in order, streamed when asked, and keeps every request's body and headers.
+    A reply given as (seconds, reply) is sent that many seconds late."""
 
     def __init__(self, replies):
         self.replies, self.requests, self.headers = list(replies), [], []
@@ -72,6 +74,9 @@ class FakeAPI:
                 api.requests.append(req)
                 api.headers.append(dict(self.headers))
                 msg = api.replies.pop(0)
+                if isinstance(msg, tuple):
+                    time.sleep(msg[0])
+                    msg = msg[1]
                 if isinstance(msg, int):                 # an HTTP error status
                     self.send_error(msg)
                     return
@@ -97,13 +102,15 @@ class FakeAPI:
 class AgentLoop(unittest.TestCase):
     CLAUDE = ("--model", "claude-opus-5-5", "--effort", "high")
 
-    def run_agent(self, replies, *args, model=CLAUDE, timeout=60):
+    def run_agent(self, replies, *args, model=CLAUDE, timeout=60, files=None, env=None):
         api = self.api = FakeAPI(replies)
         self.addCleanup(api.close)
         work = Path(tempfile.mkdtemp())
         (work / "TASK.md").write_text("Build the thing.\n")
+        for name, text in (files or {}).items():
+            (work / name).write_text(text)
         env = {**os.environ, "ANTHROPIC_API_KEY": "sk-fake", "ANTHROPIC_BASE_URL": api.url,
-               "OPENAI_API_KEY": "sk-open-fake"}
+               "OPENAI_API_KEY": "sk-open-fake", **(env or {})}
         p = subprocess.run([sys.executable, str(AGENT), *(a.format(url=api.url) for a in model), *args],
                            cwd=work, env=env, capture_output=True, text=True, timeout=timeout)
         events = [json.loads(line) for line in p.stdout.splitlines()]
@@ -138,13 +145,13 @@ class AgentLoop(unittest.TestCase):
         self.assertEqual(sorted(t["name"] for t in r["tools"]), ["bash", "write_file"])
 
     def test_every_call_is_logged_with_its_time_tokens_and_dollars(self):
-        # Opus 5.5: $4 in, $20 out per million; cache writes 1.25x, cache reads 0.1x input
+        # Opus 5.5: $4 in, $20 out per million; cache writes 1.25x, cache reads 0.05x input (0.1x on most models)
         _, events, _, _ = self.run_agent([
             reply([bash("t1", "true")], "tool_use", usage=(1_000_000, 0, 0, 0)),
             reply([{"type": "text", "text": "ok"}], "end_turn", usage=(0, 100_000, 1_000_000, 1_000_000))])
         calls = [e for e in events if e["event"] == "call"]
-        self.assertEqual([c["usd"] for c in calls], [4.0, 2.0 + 5.0 + 0.4])
-        self.assertAlmostEqual(calls[-1]["total_usd"], 11.4)
+        self.assertEqual([c["usd"] for c in calls], [4.0, 2.0 + 5.0 + 0.2])
+        self.assertAlmostEqual(calls[-1]["total_usd"], 11.2)
         self.assertTrue(all(c["utc"].endswith("Z") for c in calls))
         self.assertEqual(calls[0]["content"][0]["name"], "bash")   # the transcript is in the log
         tool = next(e for e in events if e["event"] == "tool")
@@ -172,6 +179,16 @@ class AgentLoop(unittest.TestCase):
         self.assertEqual(len(reqs), 1)
         self.assertFalse((work / "ran").exists())
         self.assertEqual(events[-1]["reason"], "max_tokens")
+
+    def test_haiku_is_priced_by_prompt_length(self):
+        # Haiku 5.5: $0.10 / $0.50 per million up to a 100,000-token prompt (cache counted), $0.50 / $2.50 over it
+        _, events, _, _ = self.run_agent([
+            reply([bash("t1", "true")], "tool_use", usage=(100_000, 1_000_000, 0, 0)),
+            reply([{"type": "text", "text": "ok"}], "end_turn", usage=(60_001, 1_000_000, 0, 40_000))],
+            model=("--model", "claude-haiku-5-5", "--effort", "high"))
+        usd = [e["usd"] for e in events if e["event"] == "call"]
+        self.assertAlmostEqual(usd[0], 0.01 + 0.5)
+        self.assertAlmostEqual(usd[1], 60_001 * 0.5e-6 + 40_000 * 0.05e-6 + 2.5)   # the whole request repriced
 
     def test_the_spending_cap_stops_the_run(self):
         loop = reply([bash("t1", "true")], "tool_use", usage=(1_000_000, 0, 0, 0))   # $4 a call
@@ -218,6 +235,7 @@ def fn(id_, name, arguments):
     return {"id": id_, "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
+CLEARED = "[output cleared to keep the conversation within the model's context]"
 OPEN = ("--api", "openai", "--model", "open-test", "--base-url", "{url}/v1")
 OPEN_DONE = chat({"content": "done"}, "stop")
 
@@ -268,11 +286,184 @@ class OpenModelLoop(unittest.TestCase):
         self.assertEqual(events[-1]["reason"], "api_error")
         self.assertIn("500", events[-1]["error"])
 
+    def test_a_hosted_model_is_priced_per_million_tokens_and_capped(self):
+        call = lambda: chat({"content": None, "tool_calls": [fn("a", "bash", '{"command": "true"}')]}, "tool_calls",
+                            usage=(1_000_000, 500_000))
+        _, events, reqs, _ = self.run_agent([call(), call(), OPEN_DONE], "--usd-per-mtok", "1", "4",
+                                            "--max-usd", "5", model=OPEN)
+        self.assertEqual([e["usd"] for e in events if e["event"] == "call"], [3.0, 3.0])
+        self.assertEqual((events[-1]["reason"], events[-1]["total_usd"]), ("max_usd", 6.0))
+
+    def test_near_its_context_limit_the_oldest_command_outputs_are_cleared(self):
+        run = lambda i, prompt: chat({"content": None, "tool_calls": [fn(i, "bash", json.dumps({"command": f"echo out-{i}"}))]},
+                                     "tool_calls", usage=(prompt, 10))
+        _, events, reqs, _ = self.run_agent([run("a", 100), run("b", 200), run("c", 900), OPEN_DONE],
+                                            "--context-tokens", "1000", model=OPEN)
+        outputs = lambda req: [m["content"] for m in req["messages"] if m["role"] == "tool"]
+        self.assertEqual(outputs(reqs[2]), ["out-a\n", "out-b\n"])          # below the limit: all kept
+        self.assertEqual(outputs(reqs[3]), [CLEARED, CLEARED, "out-c\n"])    # past 3/4 of it: the oldest half goes
+        self.assertEqual([e["cleared"] for e in events if e["event"] == "clear"], [2])
+
     def test_the_tool_shell_never_sees_the_open_model_key(self):
         _, _, reqs, _ = self.run_agent([
             chat({"content": None, "tool_calls": [fn("e", "bash", json.dumps({"command": "env"}))]}, "tool_calls"),
             OPEN_DONE], model=OPEN)
         self.assertNotIn("sk-open-fake", reqs[1]["messages"][3]["content"])
+
+
+def text(t, usage=(100, 50, 0, 0)):
+    return reply([{"type": "text", "text": t}], "end_turn", usage=usage)
+
+
+def tool(id_, name, **args):
+    return reply([{"type": "tool_use", "id": id_, "name": name, "input": args}], "tool_use")
+
+
+# A stand-in for the Critic's submit.py: a design passes if every file says "good". Each call is recorded.
+FAKE_SUBMIT = """import json, pathlib, sys
+with open('submits.log', 'a') as f: f.write(' '.join(sys.argv[1:]) + '\\n')
+good = all('good' in pathlib.Path(p).read_text() for p in sys.argv[3:])
+print(json.dumps({'verdict': 'pass' if good else 'fail_sim', 'timing_met': good}))
+"""
+
+
+def design(quality):
+    """A Weaver reply that writes a design of that quality and lists it in design.json."""
+    return tool("d", "bash", command=f"echo {quality} > d.sv; echo '{{\"top\": \"m\", \"files\": [\"d.sv\"]}}' > design.json")
+
+
+def role(request):
+    """Which role a request came from, by its system prompt."""
+    s = request["system"]
+    return "reviewer" if s.startswith("You review") else "planner" if s.startswith("You plan") else "weaver"
+
+
+class Flows(unittest.TestCase):
+    """The agent dimension (A1 Weaver, A2 + reviewer, A3 + reviewer + planner) and the control dimension
+    (C1 the Weaver calls the others as tools; C2 fixed rounds with a mechanical stop check)."""
+    run_agent = AgentLoop.run_agent
+
+    def c2(self, replies, agents, evaluator="E2", files=None):
+        return self.run_agent(replies, "--agents", agents, "--control", "C2",
+                              files={"submit.py": FAKE_SUBMIT, **(files or {})},
+                              env={"HDA_BLOCK": "mult", "HDA_EVALUATOR": evaluator})
+
+    def test_in_c1_the_weaver_asks_a_read_only_reviewer_in_a_conversation_of_its_own(self):
+        p, events, reqs, work = self.run_agent([
+            tool("a", "ask_reviewer", request="Review d.sv"),
+            tool("r1", "read_file", path="d.sv"),
+            tool("r2", "write_file", path="evil.txt", content="x"),    # not a reviewer tool
+            text("Fix the carry."),
+            DONE], "--agents", "A2", files={"d.sv": "module m; endmodule\n"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([role(r) for r in reqs], ["weaver", "reviewer", "reviewer", "reviewer", "weaver"])
+        self.assertEqual(sorted(t["name"] for t in reqs[0]["tools"]), ["ask_reviewer", "bash", "write_file"])
+        self.assertEqual(sorted(t["name"] for t in reqs[1]["tools"]), ["list_files", "read_file"])
+        self.assertEqual(reqs[1]["messages"], [{"role": "user", "content": "Review d.sv"}])   # a fresh conversation
+        self.assertIn("module m; endmodule", reqs[2]["messages"][-1]["content"][0]["content"])
+        self.assertIn("no tool named write_file", reqs[3]["messages"][-1]["content"][0]["content"])
+        self.assertFalse((work / "evil.txt").exists())
+        self.assertEqual(reqs[4]["messages"][-1]["content"][0]["content"], "Fix the carry.")   # its answer
+        self.assertEqual([e["role"] for e in events if e["event"] == "call"],
+                         ["weaver", "reviewer", "reviewer", "reviewer", "weaver"])
+        self.assertEqual(events[-1]["reason"], "end_turn")
+
+    def test_a3_in_c1_also_offers_the_planner(self):
+        _, _, reqs, _ = self.run_agent([tool("a", "ask_planner", request="Plan it"), text("1. Do it."), DONE],
+                                       "--agents", "A3")
+        self.assertEqual(sorted(t["name"] for t in reqs[0]["tools"]),
+                         ["ask_planner", "ask_reviewer", "bash", "write_file"])
+        self.assertEqual(role(reqs[1]), "planner")
+        self.assertEqual(reqs[2]["messages"][-1]["content"][0]["content"], "1. Do it.")
+
+    def test_a1_c2_grades_every_round_and_stops_once_the_design_passes_and_the_weaver_says_done(self):
+        p, events, reqs, work = self.c2([
+            design("bad"), text("first try"),               # round 1: fails
+            design("good"), text("better"),                 # round 2: passes, but the Weaver has not said DONE
+            text("All checked.\nDONE")], "A1")              # round 3: passes and DONE
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((work / "submits.log").read_text().splitlines(), ["mult m d.sv"] * 3)
+        rounds = [e for e in events if e["event"] == "round"]
+        self.assertEqual([(r["passed"], r["done"]) for r in rounds], [(False, False), (True, False), (True, True)])
+        self.assertIn("fail_sim", reqs[2]["messages"][-1]["content"])     # round 2 starts with round 1's grade
+        self.assertIn("DONE", reqs[0]["system"])                          # the Weaver is told the rules
+        self.assertEqual(events[-1]["reason"], "done")
+
+    def test_a_missing_design_list_fails_the_round_and_says_why(self):
+        _, events, reqs, _ = self.c2([text("no design yet"), design("good"), text("DONE")], "A1")
+        self.assertIn("design.json", reqs[1]["messages"][-1]["content"])
+        self.assertEqual([r["passed"] for r in events if r["event"] == "round"], [False, True])
+
+    def test_a2_c2_stops_only_when_the_reviewer_has_no_issues(self):
+        _, events, reqs, _ = self.c2([
+            design("good"), text("done, I think"),
+            text("The lanes leak carries."),                # reviewer, round 1
+            text("fixed"),
+            text("Looks right.\nNO ISSUES")], "A2")         # reviewer, round 2
+        self.assertEqual([role(r) for r in reqs], ["weaver", "weaver", "reviewer", "weaver", "reviewer"])
+        self.assertIn("pass", reqs[2]["messages"][0]["content"])         # the reviewer sees the grade
+        self.assertIn("The lanes leak carries.", reqs[3]["messages"][-1]["content"])
+        self.assertEqual([r["done"] for r in events if r["event"] == "round"], [False, True])
+        self.assertEqual(events[-1]["reason"], "done")
+
+    def test_a3_c2_plans_first_and_the_plan_reaches_the_weaver_and_the_reviewer(self):
+        _, _, reqs, _ = self.c2([
+            text("PLAN: tiles of 16 bits"),                  # planner
+            design("good"), text("built"),
+            text("NO ISSUES")], "A3")
+        self.assertEqual([role(r) for r in reqs], ["planner", "weaver", "weaver", "reviewer"])
+        self.assertIn("Build the thing.", reqs[0]["messages"][0]["content"])
+        self.assertIn("PLAN: tiles of 16 bits", reqs[1]["messages"][0]["content"])
+        self.assertIn("PLAN: tiles of 16 bits", reqs[3]["messages"][0]["content"])
+
+    def test_e1_c2_rounds_run_the_weavers_own_checks_and_the_critic_grades_once_at_the_end(self):
+        check = tool("c", "write_file", path="check.sh", content="grep -q good d.sv")
+        p, events, reqs, work = self.c2([
+            check, design("bad"), text("try"),
+            design("good"), text("DONE")], "A1", evaluator="E1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([r["passed"] for r in events if r["event"] == "round"], [False, True])
+        self.assertIn("check.sh", reqs[0]["system"])
+        self.assertEqual((work / "submits.log").read_text().splitlines(), ["mult m d.sv"])   # once
+        self.assertEqual(next(e for e in events if e["event"] == "submit")["result"]["verdict"], "pass")
+
+    def test_e1_c2_still_submits_when_the_budget_ends_the_run(self):
+        costly = reply([{"type": "tool_use", "id": "d", "name": "bash",
+                         "input": {"command": "echo good > d.sv; echo '{\"top\": \"m\", \"files\": [\"d.sv\"]}' > design.json"}}],
+                       "tool_use", usage=(1_000_000, 0, 0, 0))
+        _, events, _, work = self.run_agent(
+            [costly], "--control", "C2", "--max-usd", "1",
+            files={"submit.py": FAKE_SUBMIT}, env={"HDA_BLOCK": "mult", "HDA_EVALUATOR": "E1"})
+        self.assertEqual((work / "submits.log").read_text().splitlines(), ["mult m d.sv"])
+        self.assertEqual(events[-1]["reason"], "max_usd")
+
+    def test_at_the_soft_deadline_a_command_is_cut_short_the_run_ends_and_e1_c2_still_submits(self):
+        slow = tool("d", "bash", command="echo good > d.sv; echo '{\"top\": \"m\", \"files\": [\"d.sv\"]}' > design.json; "
+                                         "sleep 30")
+        t0 = time.time()
+        _, events, _, work = self.run_agent(
+            [slow, text("never asked")], "--control", "C2", files={"submit.py": FAKE_SUBMIT},
+            env={"HDA_BLOCK": "mult", "HDA_EVALUATOR": "E1", "HDA_DEADLINE": str(time.time() + 3)})
+        self.assertLess(time.time() - t0, 20)
+        self.assertEqual(events[-1]["reason"], "time_limit")
+        self.assertEqual((work / "submits.log").read_text().splitlines(), ["mult m d.sv"])
+
+    def test_a_model_reply_still_pending_at_the_soft_deadline_ends_the_run_and_e1_c2_still_submits(self):
+        design = chat({"content": None, "tool_calls": [fn("d", "bash", json.dumps(
+            {"command": "echo good > d.sv; echo '{\"top\": \"m\", \"files\": [\"d.sv\"]}' > design.json"}))]},
+            "tool_calls")
+        t0 = time.time()
+        _, events, _, work = self.run_agent(
+            [design, (30, OPEN_DONE)], "--control", "C2", model=OPEN, files={"submit.py": FAKE_SUBMIT},
+            env={"HDA_BLOCK": "mult", "HDA_EVALUATOR": "E1", "HDA_DEADLINE": str(time.time() + 3)})
+        self.assertLess(time.time() - t0, 20)
+        self.assertEqual(events[-1]["reason"], "time_limit")
+        self.assertEqual((work / "submits.log").read_text().splitlines(), ["mult m d.sv"])
+
+    def test_c2_needs_the_block_and_evaluator_from_the_harness(self):
+        p, _, reqs, _ = self.run_agent([DONE], "--control", "C2")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(reqs, [])
 
 
 if __name__ == "__main__":
